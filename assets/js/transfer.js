@@ -217,11 +217,51 @@
     }, 1500);
   }
 
+  // Helper: Clamp wire chunk size to negotiated SCTP maxMessageSize when available
+  function getEffectiveChunkSize(conn, preferredChunkSize) {
+    const sctpMax = conn && conn.peerConnection && conn.peerConnection.sctp
+      ? conn.peerConnection.sctp.maxMessageSize
+      : 0;
+    if (sctpMax && sctpMax > 0) {
+      return Math.max(16 * 1024, Math.min(preferredChunkSize, sctpMax));
+    }
+    return preferredChunkSize;
+  }
+
+  // Helper: Wait properly for SCTP send buffer to drain without trickling 1 chunk per timeout
+  async function waitForBufferDrain(conn, lowMark, highMark) {
+    const dc = conn && conn.dataChannel;
+    if (!dc || dc.readyState !== 'open') return;
+
+    while (!transferCancelled && conn && conn.open && dc.readyState === 'open' && dc.bufferedAmount >= highMark) {
+      await new Promise(resolve => {
+        let done = false;
+        let timer = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          dc.removeEventListener('bufferedamountlow', finish);
+          resolve();
+        };
+
+        if (dc.bufferedAmount <= lowMark || dc.readyState !== 'open') {
+          return resolve();
+        }
+
+        dc.addEventListener('bufferedamountlow', finish, { once: true });
+        timer = setTimeout(finish, 25);
+      });
+    }
+  }
+
   // 2. Single Resumable File Stream Engine
   async function sendSingleFile(conn, file, currentIdx, totalFiles) {
     const cfg = window.LS.config;
-    const CHUNK_SIZE = cfg.CHUNK_SIZE;
+    const CHUNK_SIZE = getEffectiveChunkSize(conn, cfg.CHUNK_SIZE);
     const BLOCK_SIZE = cfg.BLOCK_SIZE;
+    const BACKPRESSURE_LIMIT = cfg.BACKPRESSURE_LIMIT || (4 * 1024 * 1024);
+    const BACKPRESSURE_LOW = cfg.BACKPRESSURE_LOW || (1024 * 1024);
     const transferId = (file.name + '_' + file.size + '_' + (file.lastModified || 0)).replace(/[^a-zA-Z0-9_]/g, '_');
 
     isTransferring = true;
@@ -282,7 +322,7 @@
 
     if (conn.dataChannel) {
       try {
-        conn.dataChannel.bufferedAmountLowThreshold = cfg.BACKPRESSURE_LOW || (256 * 1024); // 256 KB
+        conn.dataChannel.bufferedAmountLowThreshold = BACKPRESSURE_LOW;
         conn.dataChannel.binaryType = 'arraybuffer';
       } catch (e) {}
     }
@@ -361,26 +401,10 @@
       while (blockOffset < blockBuffer.byteLength) {
         if (transferCancelled || !conn || !conn.open) break;
 
-        // Optimal event-driven SCTP backpressure control (high-throughput pipeline)
-        if (conn.dataChannel && conn.dataChannel.bufferedAmount > cfg.BACKPRESSURE_LIMIT) {
-          await new Promise(resolve => {
-            let done = false;
-            const resume = () => {
-              if (done) return;
-              done = true;
-              if (conn.dataChannel) {
-                conn.dataChannel.removeEventListener('bufferedamountlow', resume);
-              }
-              resolve();
-            };
-
-            if (!conn.dataChannel || conn.dataChannel.bufferedAmount <= (cfg.BACKPRESSURE_LOW || 256 * 1024)) {
-              return resolve();
-            }
-
-            conn.dataChannel.addEventListener('bufferedamountlow', resume, { once: true });
-            setTimeout(resume, 80);
-          });
+        // Optimal event-driven SCTP backpressure control (keeps pipe full at maximum link speed)
+        if (conn.dataChannel && conn.dataChannel.bufferedAmount >= BACKPRESSURE_LIMIT) {
+          await waitForBufferDrain(conn, BACKPRESSURE_LOW, BACKPRESSURE_LIMIT);
+          if (transferCancelled || !conn || !conn.open) break;
         }
 
         const sendLen = Math.min(CHUNK_SIZE, blockBuffer.byteLength - blockOffset);
@@ -434,7 +458,7 @@
     // Step 3: DRAIN BUFFER - wait until bufferedAmount is drained or threshold/timeout reached
     if (fileOffset >= file.size) {
       const drainStartTime = Date.now();
-      const MAX_DRAIN_MS = 3500; // max 3.5 seconds drain wait
+      const MAX_DRAIN_MS = 15000; // max 15 seconds drain wait for larger WAN buffers
       const DRAIN_THRESHOLD = 64 * 1024; // If under 64 KB, it's virtually flushed
 
       while (!transferCancelled && conn && (conn.open || (conn.dataChannel && conn.dataChannel.readyState === 'open'))) {

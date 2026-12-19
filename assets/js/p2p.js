@@ -39,18 +39,13 @@
 
     try {
       const iceServers = [
-        // Primary Global STUN servers (Fastest Anycast, lowest latency worldwide)
+        // Primary Global STUN servers (Fastest Anycast UDP for direct P2P hole-punching)
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
         { urls: 'stun:stun.cloudflare.com:3478' },
         { urls: 'stun:global.stun.twilio.com:3478' },
         { urls: 'stun:stun.services.mozilla.com:3478' },
-        { urls: 'stun:stun.nextcloud.com:443' },
-        { urls: 'stun:openrelay.metered.ca:80' },
-        // Worldwide Fallback TURN Relays (Guarantees connection across Symmetric NAT, cellular hotspots & corporate firewalls)
+        // Fallback TURN Relay (only used if direct UDP P2P fails under strict Symmetric NAT/firewalls; UDP listed before TCP)
         {
           urls: [
             'turn:openrelay.metered.ca:80',
@@ -67,7 +62,8 @@
         debug: 1,
         config: {
           iceServers,
-          iceCandidatePoolSize: 10
+          iceTransportPolicy: 'all',
+          iceCandidatePoolSize: 4
         }
       });
 
@@ -230,18 +226,43 @@
       if (conn.dataChannel) {
         try {
           conn.dataChannel.binaryType = 'arraybuffer';
-          conn.dataChannel.bufferedAmountLowThreshold = (cfg.BACKPRESSURE_LOW || 512 * 1024);
+          conn.dataChannel.bufferedAmountLowThreshold = (cfg.BACKPRESSURE_LOW || 1024 * 1024);
         } catch (e) {}
       }
 
-      // Candidate pair inspection (log connection path: host LAN vs reflexive)
+      // Candidate pair inspection (accurately log Direct LAN vs Direct P2P vs TURN Relay)
       if (conn.peerConnection && conn.peerConnection.getStats) {
         conn.peerConnection.getStats().then(stats => {
+          let activePair = null;
           stats.forEach(report => {
             if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.nominated) {
-              console.log('[LS:P2P] Active ICE Candidate Pair established (Direct P2P)');
+              activePair = report;
             }
           });
+          if (!activePair) return;
+
+          const localCand = stats.get(activePair.localCandidateId);
+          const remoteCand = stats.get(activePair.remoteCandidateId);
+          const localType = localCand ? localCand.candidateType : 'unknown';
+          const remoteType = remoteCand ? remoteCand.candidateType : 'unknown';
+          const protocol = (localCand && localCand.protocol) ? localCand.protocol.toUpperCase() : 'UNKNOWN';
+          const rttMs = typeof activePair.currentRoundTripTime === 'number'
+            ? `${Math.round(activePair.currentRoundTripTime * 1000)}ms RTT`
+            : 'RTT n/a';
+          const isRelay = localType === 'relay' || remoteType === 'relay';
+          const pathLabel = isRelay
+            ? 'TURN Relay'
+            : (localType === 'host' && remoteType === 'host' ? 'Direct LAN' : 'Direct P2P');
+
+          console.log(`[LS:P2P] ICE Path: ${pathLabel} (${localType} <-> ${remoteType}, ${protocol}, ${rttMs})`);
+          if (peerConnections[conn.peer]) {
+            peerConnections[conn.peer].connectionPath = pathLabel;
+            peerConnections[conn.peer].isRelay = isRelay;
+            peerConnections[conn.peer].protocol = protocol;
+          }
+          if (isRelay && window.LS.ui) {
+            window.LS.ui.showToast('Connected via TURN relay (direct P2P blocked by NAT — speed may be limited)');
+          }
         }).catch(() => {});
       }
 
@@ -250,7 +271,7 @@
         type: 'device-info',
         name: cfg.myDeviceName,
         os: cfg.myDeviceOs,
-        type: cfg.myDeviceType,
+        deviceType: cfg.myDeviceType,
         icon: cfg.myDeviceIcon,
         pin: cfg.myShortPin
       }));
@@ -291,8 +312,8 @@
             }
             peerConnections[conn.peer].name = packet.name || peerConnections[conn.peer].name || 'Friend Device';
             peerConnections[conn.peer].os = packet.os || peerConnections[conn.peer].os || 'Remote';
-            peerConnections[conn.peer].type = packet.type || peerConnections[conn.peer].type || 'mobile';
-            peerConnections[conn.peer].icon = packet.icon || peerConnections[conn.peer].icon || (packet.type === 'mobile' ? '📱' : '💻');
+            peerConnections[conn.peer].type = packet.deviceType || peerConnections[conn.peer].type || 'mobile';
+            peerConnections[conn.peer].icon = packet.icon || peerConnections[conn.peer].icon || (peerConnections[conn.peer].type === 'mobile' ? '📱' : '💻');
             peerConnections[conn.peer].pin = packet.pin || peerConnections[conn.peer].pin || (conn.peer ? conn.peer.replace('dsoan_', '') : '');
             window.LS.app.notifyDevicesChanged();
             return;
@@ -391,7 +412,7 @@
       type: 'device-info',
       name: cfg.myDeviceName,
       os: cfg.myDeviceOs,
-      type: cfg.myDeviceType,
+      deviceType: cfg.myDeviceType,
       icon: cfg.myDeviceIcon,
       pin: cfg.myShortPin
     });

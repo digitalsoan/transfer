@@ -146,10 +146,10 @@
     myDeviceIcon,
     myShortPin,
     myPeerId,
-    CHUNK_SIZE: 16 * 1024,                // 16 KB MTU-safe chunk (eliminates UDP fragmentation & stalls across international WAN links)
-    BLOCK_SIZE: 2 * 1024 * 1024,          // 2 MB memory-safe disk read buffer
-    BACKPRESSURE_LIMIT: 1024 * 1024,      // 1 MB SCTP pipeline depth (prevents buffer bloat & RTT latency inflation)
-    BACKPRESSURE_LOW: 256 * 1024,         // 256 KB resume threshold for continuous maximum throughput
+    CHUNK_SIZE: 64 * 1024,                // 64 KB optimal WebRTC DataChannel chunk (4x less SCTP overhead)
+    BLOCK_SIZE: 4 * 1024 * 1024,          // 4 MB memory-safe disk read buffer
+    BACKPRESSURE_LIMIT: 4 * 1024 * 1024,  // 4 MB SCTP pipeline depth (keeps high-RTT WAN links saturated)
+    BACKPRESSURE_LOW: 1024 * 1024,        // 1 MB resume threshold so the send pipe never runs dry
     getMimeType,
     getFileCategory
   };
