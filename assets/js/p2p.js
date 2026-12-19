@@ -95,10 +95,22 @@
       peer.on('connection', (conn) => {
         console.log('[LS:P2P] Incoming connection from peer:', conn.peer);
         const existing = peerConnections[conn.peer];
-        if (existing && existing.conn && (existing.conn.open || (existing.conn.dataChannel && existing.conn.dataChannel.readyState === 'open'))) {
-          console.log('[LS:P2P] Already have open connection with peer:', conn.peer, '- ignoring duplicate');
-          try { conn.close(); } catch (e) {}
-          return;
+        if (existing && existing.conn) {
+          const oldPc = existing.conn.peerConnection;
+          const oldIce = oldPc ? oldPc.iceConnectionState : '';
+          const oldConnState = oldPc ? oldPc.connectionState : '';
+          const oldHealthy = (existing.conn.open || (existing.conn.dataChannel && existing.conn.dataChannel.readyState === 'open'))
+            && oldIce !== 'failed' && oldIce !== 'disconnected' && oldIce !== 'closed'
+            && oldConnState !== 'failed' && oldConnState !== 'disconnected' && oldConnState !== 'closed';
+          const transferStalled = !!(window.LS.transfer && window.LS.transfer.isIncomingStalled && window.LS.transfer.isIncomingStalled());
+
+          if (oldHealthy && !transferStalled) {
+            console.log('[LS:P2P] Already have healthy open connection with peer:', conn.peer, '- ignoring duplicate');
+            try { conn.close(); } catch (e) {}
+            return;
+          }
+          console.log('[LS:P2P] Replacing unhealthy/stalled connection with peer:', conn.peer, `(ice=${oldIce}, conn=${oldConnState}, stalled=${transferStalled})`);
+          try { existing.conn.close(); } catch (e) {}
         }
         setupConnectionEvents(conn);
       });
@@ -232,38 +244,90 @@
 
       // Candidate pair inspection (accurately log Direct LAN vs Direct P2P vs TURN Relay)
       if (conn.peerConnection && conn.peerConnection.getStats) {
-        conn.peerConnection.getStats().then(stats => {
-          let activePair = null;
-          stats.forEach(report => {
-            if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.nominated) {
-              activePair = report;
+        const inspectIcePath = () => {
+          if (!conn.peerConnection || !conn.peerConnection.getStats) return;
+          conn.peerConnection.getStats().then(stats => {
+            let activePair = null;
+            stats.forEach(report => {
+              if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.nominated) {
+                activePair = report;
+              }
+            });
+            if (!activePair) return;
+
+            const localCand = stats.get(activePair.localCandidateId);
+            const remoteCand = stats.get(activePair.remoteCandidateId);
+            const localType = localCand ? localCand.candidateType : 'unknown';
+            const remoteType = remoteCand ? remoteCand.candidateType : 'unknown';
+            const protocol = (localCand && localCand.protocol) ? localCand.protocol.toUpperCase() : 'UNKNOWN';
+            const rttMs = typeof activePair.currentRoundTripTime === 'number'
+              ? `${Math.round(activePair.currentRoundTripTime * 1000)}ms RTT`
+              : 'RTT n/a';
+            const isRelay = localType === 'relay' || remoteType === 'relay';
+            const pathLabel = isRelay
+              ? 'TURN Relay'
+              : (localType === 'host' && remoteType === 'host' ? 'Direct LAN' : 'Direct P2P');
+
+            console.log(`[LS:P2P] ICE Path: ${pathLabel} (${localType} <-> ${remoteType}, ${protocol}, ${rttMs})`);
+            if (peerConnections[conn.peer]) {
+              peerConnections[conn.peer].connectionPath = pathLabel;
+              peerConnections[conn.peer].isRelay = isRelay;
+              peerConnections[conn.peer].protocol = protocol;
             }
-          });
-          if (!activePair) return;
+            const statusText = document.getElementById('statusText');
+            if (statusText) {
+              statusText.textContent = `${pathLabel} • ${protocol} (${rttMs})`;
+            }
+            if (isRelay && window.LS.ui) {
+              window.LS.ui.showToast('Connected via TURN relay (direct P2P blocked by NAT — speed may be limited)');
+            }
+          }).catch(() => {});
+        };
+        inspectIcePath();
+        setTimeout(inspectIcePath, 1500);
+      }
 
-          const localCand = stats.get(activePair.localCandidateId);
-          const remoteCand = stats.get(activePair.remoteCandidateId);
-          const localType = localCand ? localCand.candidateType : 'unknown';
-          const remoteType = remoteCand ? remoteCand.candidateType : 'unknown';
-          const protocol = (localCand && localCand.protocol) ? localCand.protocol.toUpperCase() : 'UNKNOWN';
-          const rttMs = typeof activePair.currentRoundTripTime === 'number'
-            ? `${Math.round(activePair.currentRoundTripTime * 1000)}ms RTT`
-            : 'RTT n/a';
-          const isRelay = localType === 'relay' || remoteType === 'relay';
-          const pathLabel = isRelay
-            ? 'TURN Relay'
-            : (localType === 'host' && remoteType === 'host' ? 'Direct LAN' : 'Direct P2P');
+      // Monitor ICE & PeerConnection health so silent WAN drops trigger clean reconnect + resume
+      if (conn.peerConnection) {
+        let disconnectedTimer = null;
+        const handlePcState = () => {
+          const pc = conn.peerConnection;
+          if (!pc) return;
+          const iceState = pc.iceConnectionState;
+          const connState = pc.connectionState;
+          console.log(`[LS:P2P] PC state for ${conn.peer}: ice=${iceState}, conn=${connState}`);
 
-          console.log(`[LS:P2P] ICE Path: ${pathLabel} (${localType} <-> ${remoteType}, ${protocol}, ${rttMs})`);
-          if (peerConnections[conn.peer]) {
-            peerConnections[conn.peer].connectionPath = pathLabel;
-            peerConnections[conn.peer].isRelay = isRelay;
-            peerConnections[conn.peer].protocol = protocol;
+          if (iceState === 'connected' || iceState === 'completed' || connState === 'connected') {
+            if (disconnectedTimer) {
+              clearTimeout(disconnectedTimer);
+              disconnectedTimer = null;
+            }
+            return;
           }
-          if (isRelay && window.LS.ui) {
-            window.LS.ui.showToast('Connected via TURN relay (direct P2P blocked by NAT — speed may be limited)');
+
+          if (iceState === 'failed' || connState === 'failed') {
+            if (disconnectedTimer) { clearTimeout(disconnectedTimer); disconnectedTimer = null; }
+            console.warn('[LS:P2P] ICE/PeerConnection failed, closing dead channel for reconnect:', conn.peer);
+            try { conn.close(); } catch (e) {}
+            return;
           }
-        }).catch(() => {});
+
+          if (iceState === 'disconnected' || connState === 'disconnected') {
+            if (!disconnectedTimer) {
+              disconnectedTimer = setTimeout(() => {
+                disconnectedTimer = null;
+                const curPc = conn.peerConnection;
+                const stillBad = curPc && (curPc.iceConnectionState === 'disconnected' || curPc.iceConnectionState === 'failed' || curPc.connectionState === 'disconnected' || curPc.connectionState === 'failed');
+                if (stillBad) {
+                  console.warn('[LS:P2P] Connection stayed disconnected >4s, closing to trigger auto-resume:', conn.peer);
+                  try { conn.close(); } catch (e) {}
+                }
+              }, 4000);
+            }
+          }
+        };
+        conn.peerConnection.addEventListener('iceconnectionstatechange', handlePcState);
+        conn.peerConnection.addEventListener('connectionstatechange', handlePcState);
       }
 
       // Send identity packet to remote peer

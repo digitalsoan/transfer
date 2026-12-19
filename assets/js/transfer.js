@@ -228,15 +228,23 @@
     return preferredChunkSize;
   }
 
-  // Helper: Wait properly for SCTP send buffer to drain without trickling 1 chunk per timeout
-  async function waitForBufferDrain(conn, lowMark, highMark, maxWaitMs = 4000) {
+  // Helper: Wait properly for SCTP send buffer to drain; returns false if buffer is completely frozen (stalled)
+  async function waitForBufferDrain(conn, lowMark, highMark, maxWaitMs = 8000) {
     const dc = conn && conn.dataChannel;
-    if (!dc || dc.readyState !== 'open') return;
+    if (!dc || dc.readyState !== 'open') return false;
     const waitStart = Date.now();
+    let lastProgressAt = waitStart;
+    let lowestSeen = dc.bufferedAmount;
 
     while (!transferCancelled && conn && conn.open && dc.readyState === 'open' && dc.bufferedAmount >= highMark) {
-      if (Date.now() - waitStart > maxWaitMs) {
-        break;
+      const now = Date.now();
+      if (dc.bufferedAmount < lowestSeen) {
+        lowestSeen = dc.bufferedAmount;
+        lastProgressAt = now;
+      }
+      // If bytes are not draining at all for >8s (or total wait > maxWaitMs), report stall so caller can recover
+      if (now - lastProgressAt > maxWaitMs) {
+        return false;
       }
       await new Promise(resolve => {
         let done = false;
@@ -257,19 +265,50 @@
         timer = setTimeout(finish, 30);
       });
     }
+    return true;
   }
 
-  // Helper: Pick safe dynamic backpressure ceiling based on connection path (Direct P2P vs TURN Relay)
+  // Helper: Query receiver's exact receivedBytes so reconnects never lose or duplicate bytes
+  async function queryReceiverOffset(conn, transferId, timeoutMs = 1500) {
+    if (!conn || !conn.open) return 0;
+    let offset = 0;
+    try {
+      conn.send(JSON.stringify({
+        type: 'file-resume-query',
+        transferId: transferId
+      }));
+    } catch (e) {
+      return 0;
+    }
+
+    await new Promise(resolve => {
+      const t = setTimeout(() => {
+        if (conn._resumeResolver) conn._resumeResolver = null;
+        resolve();
+      }, timeoutMs);
+      conn._resumeResolver = (receivedBytes) => {
+        clearTimeout(t);
+        conn._resumeResolver = null;
+        offset = receivedBytes || 0;
+        resolve();
+      };
+    });
+    return offset;
+  }
+
+  // Helper: Pick safe dynamic chunk & backpressure ceiling based on connection path (Direct P2P vs TURN Relay)
   function getDynamicBackpressure(conn, cfg) {
     const peers = window.LS.p2p && window.LS.p2p.getPeerConnections ? window.LS.p2p.getPeerConnections() : {};
     const peerMeta = conn && conn.peer ? peers[conn.peer] : null;
     if (peerMeta && peerMeta.isRelay) {
       return {
-        limit: 512 * 1024,   // 512 KB avoids bufferbloat & stalls on slow TURN relays
+        chunkSize: 16 * 1024, // 16 KB avoids fragmentation/drops on public TURN relays
+        limit: 512 * 1024,    // 512 KB avoids bufferbloat & stalls on slow TURN relays
         low: 128 * 1024
       };
     }
     return {
+      chunkSize: getEffectiveChunkSize(conn, cfg.CHUNK_SIZE),
       limit: cfg.BACKPRESSURE_LIMIT || (2 * 1024 * 1024),
       low: cfg.BACKPRESSURE_LOW || (512 * 1024)
     };
@@ -278,9 +317,9 @@
   // 2. Single Resumable File Stream Engine
   async function sendSingleFile(conn, file, currentIdx, totalFiles) {
     const cfg = window.LS.config;
-    let CHUNK_SIZE = getEffectiveChunkSize(conn, cfg.CHUNK_SIZE);
     const BLOCK_SIZE = cfg.BLOCK_SIZE;
     const initialBp = getDynamicBackpressure(conn, cfg);
+    let CHUNK_SIZE = initialBp.chunkSize;
     let BACKPRESSURE_LIMIT = initialBp.limit;
     let BACKPRESSURE_LOW = initialBp.low;
     const transferId = (file.name + '_' + file.size + '_' + (file.lastModified || 0)).replace(/[^a-zA-Z0-9_]/g, '_');
@@ -299,22 +338,7 @@
     const mimeType = cfg.getMimeType(file.name, file.type);
 
     // Step 1: Resumable Check - query if receiver already holds partial chunks
-    let resumeOffset = 0;
-    if (conn && conn.open) {
-      conn.send(JSON.stringify({
-        type: 'file-resume-query',
-        transferId: transferId
-      }));
-
-      await new Promise(resolve => {
-        const t = setTimeout(() => resolve(), 800);
-        conn._resumeResolver = (offset) => {
-          clearTimeout(t);
-          resumeOffset = offset || 0;
-          resolve();
-        };
-      });
-    }
+    const resumeOffset = await queryReceiverOffset(conn, transferId, 1000);
 
     let fileOffset = (resumeOffset > 0 && resumeOffset < file.size) ? resumeOffset : 0;
     if (fileOffset > 0) {
@@ -388,11 +412,35 @@
 
         if (transferCancelled) break;
 
-        console.log('[LS:Transfer] Resumed streaming from offset:', fileOffset);
+        // Exact offset sync on reconnect: ask receiver how many bytes it actually received
+        // (prevents losing un-delivered bytes that were stuck in the old send buffer)
+        const confirmedOffset = await queryReceiverOffset(conn, transferId, 2000);
+        if (confirmedOffset >= 0 && confirmedOffset < file.size) {
+          fileOffset = confirmedOffset;
+        } else if (confirmedOffset >= file.size) {
+          fileOffset = file.size;
+        }
+        if (currentTransferSession) {
+          currentTransferSession.fileOffset = fileOffset;
+          currentTransferSession.state = 'active';
+        }
+
+        // Re-apply safe dynamic limits for the new connection
+        const newBp = getDynamicBackpressure(conn, cfg);
+        CHUNK_SIZE = newBp.chunkSize;
+        BACKPRESSURE_LIMIT = newBp.limit;
+        BACKPRESSURE_LOW = newBp.low;
+        if (conn.dataChannel) {
+          try {
+            conn.dataChannel.bufferedAmountLowThreshold = BACKPRESSURE_LOW;
+            conn.dataChannel.binaryType = 'arraybuffer';
+          } catch (e) {}
+        }
+
+        console.log('[LS:Transfer] Resumed streaming from receiver-confirmed offset:', fileOffset);
         window.LS.ui.showToast(`Resumed from ${window.LS.ui.formatBytes(fileOffset)}!`);
         if (progressEta) progressEta.textContent = 'Reconnected! Resuming stream...';
         if (btnResumeTransfer) btnResumeTransfer.style.display = 'none';
-        if (currentTransferSession) currentTransferSession.state = 'active';
 
         try {
           conn.send(JSON.stringify({
@@ -424,9 +472,10 @@
 
         // Re-check dynamic backpressure (in case ICE stats finished discovering TURN relay after start)
         const liveBp = getDynamicBackpressure(conn, cfg);
-        if (liveBp.limit < BACKPRESSURE_LIMIT) {
-          BACKPRESSURE_LIMIT = liveBp.limit;
-          BACKPRESSURE_LOW = liveBp.low;
+        if (liveBp.limit < BACKPRESSURE_LIMIT || liveBp.chunkSize < CHUNK_SIZE) {
+          CHUNK_SIZE = Math.min(CHUNK_SIZE, liveBp.chunkSize);
+          BACKPRESSURE_LIMIT = Math.min(BACKPRESSURE_LIMIT, liveBp.limit);
+          BACKPRESSURE_LOW = Math.min(BACKPRESSURE_LOW, liveBp.low);
           if (conn.dataChannel) {
             try { conn.dataChannel.bufferedAmountLowThreshold = BACKPRESSURE_LOW; } catch (e) {}
           }
@@ -434,8 +483,14 @@
 
         // Optimal event-driven SCTP backpressure control (keeps pipe full at maximum link speed)
         if (conn.dataChannel && conn.dataChannel.bufferedAmount >= BACKPRESSURE_LIMIT) {
-          await waitForBufferDrain(conn, BACKPRESSURE_LOW, BACKPRESSURE_LIMIT);
+          const drained = await waitForBufferDrain(conn, BACKPRESSURE_LOW, BACKPRESSURE_LIMIT, 8000);
           if (transferCancelled || !conn || !conn.open) break;
+          if (!drained) {
+            console.warn('[LS:Transfer] Send buffer stalled for >8s at offset:', fileOffset, 'bufferedAmount:', conn.dataChannel.bufferedAmount, '- forcing reconnect & resume');
+            if (progressEta) progressEta.textContent = '⚠️ Network stalled. Reconnecting & resuming...';
+            try { conn.close(); } catch (e) {}
+            break;
+          }
         }
 
         const sendLen = Math.min(CHUNK_SIZE, blockBuffer.byteLength - blockOffset);
@@ -1231,6 +1286,13 @@
     }
   }
 
+  function isIncomingStalled() {
+    if (!incomingTransferId || !activeIncomingTransfers[incomingTransferId]) return false;
+    const active = activeIncomingTransfers[incomingTransferId];
+    const idleMs = active.lastChunkTime ? (Date.now() - active.lastChunkTime) : 0;
+    return idleMs > 6000 && active.receivedBytes < active.meta.size;
+  }
+
   // Receiver stream stall monitor
   setInterval(() => {
     if (incomingTransferId && activeIncomingTransfers[incomingTransferId]) {
@@ -1271,6 +1333,7 @@
     saveAllDirectlyToDownloads,
     saveAllToFolder,
     downloadAllAsZip,
+    isIncomingStalled,
     isCancelled,
     getSession
   };
