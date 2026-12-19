@@ -148,8 +148,8 @@
     myPeerId,
     CHUNK_SIZE: 64 * 1024,                // 64 KB optimal WebRTC DataChannel chunk (auto-clamped to sctp.maxMessageSize)
     BLOCK_SIZE: 4 * 1024 * 1024,          // 4 MB memory-safe disk read buffer
-    BACKPRESSURE_LIMIT: 2 * 1024 * 1024,  // 2 MB default safe SCTP pipeline depth (adapts up to 4 MB on fast direct links, down on relay/mobile)
-    BACKPRESSURE_LOW: 512 * 1024,         // 512 KB resume threshold so the send pipe stays saturated
+    BACKPRESSURE_LIMIT: 4 * 1024 * 1024,  // 4 MB SCTP pipeline depth for full high-RTT WAN saturation (steps down on send error)
+    BACKPRESSURE_LOW: 1024 * 1024,        // 1 MB resume threshold so the send pipe stays saturated
     getMimeType,
     getFileCategory
   };

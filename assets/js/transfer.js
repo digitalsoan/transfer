@@ -302,15 +302,15 @@
     const peerMeta = conn && conn.peer ? peers[conn.peer] : null;
     if (peerMeta && peerMeta.isRelay) {
       return {
-        chunkSize: 16 * 1024, // 16 KB avoids fragmentation/drops on public TURN relays
-        limit: 512 * 1024,    // 512 KB avoids bufferbloat & stalls on slow TURN relays
-        low: 128 * 1024
+        chunkSize: Math.min(32 * 1024, getEffectiveChunkSize(conn, cfg.CHUNK_SIZE)), // 32 KB halves relay header overhead
+        limit: 1536 * 1024,   // 1.5 MB removes 2 MB/s BDP cap on high-RTT TURN relays
+        low: 384 * 1024
       };
     }
     return {
       chunkSize: getEffectiveChunkSize(conn, cfg.CHUNK_SIZE),
-      limit: cfg.BACKPRESSURE_LIMIT || (2 * 1024 * 1024),
-      low: cfg.BACKPRESSURE_LOW || (512 * 1024)
+      limit: cfg.BACKPRESSURE_LIMIT || (4 * 1024 * 1024),
+      low: cfg.BACKPRESSURE_LOW || (1024 * 1024)
     };
   }
 
@@ -528,9 +528,12 @@
         const deliveredBytes = Math.max(0, fileOffset - inFlight);
 
         const timeDiff = (now - lastSampleTime) / 1000;
-        if (timeDiff >= 0.5) {
-          const bytesDiff = deliveredBytes - lastSampleBytes;
-          currentSpeedMBps = (bytesDiff / timeDiff) / (1024 * 1024);
+        if (timeDiff >= 0.35) {
+          const bytesDiff = Math.max(0, deliveredBytes - lastSampleBytes);
+          const instantMBps = (bytesDiff / timeDiff) / (1024 * 1024);
+          currentSpeedMBps = currentSpeedMBps > 0
+            ? (currentSpeedMBps * 0.35 + instantMBps * 0.65)
+            : instantMBps;
           lastSampleTime = now;
           lastSampleBytes = deliveredBytes;
         }
