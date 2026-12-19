@@ -229,11 +229,15 @@
   }
 
   // Helper: Wait properly for SCTP send buffer to drain without trickling 1 chunk per timeout
-  async function waitForBufferDrain(conn, lowMark, highMark) {
+  async function waitForBufferDrain(conn, lowMark, highMark, maxWaitMs = 4000) {
     const dc = conn && conn.dataChannel;
     if (!dc || dc.readyState !== 'open') return;
+    const waitStart = Date.now();
 
     while (!transferCancelled && conn && conn.open && dc.readyState === 'open' && dc.bufferedAmount >= highMark) {
+      if (Date.now() - waitStart > maxWaitMs) {
+        break;
+      }
       await new Promise(resolve => {
         let done = false;
         let timer = null;
@@ -250,18 +254,35 @@
         }
 
         dc.addEventListener('bufferedamountlow', finish, { once: true });
-        timer = setTimeout(finish, 25);
+        timer = setTimeout(finish, 30);
       });
     }
+  }
+
+  // Helper: Pick safe dynamic backpressure ceiling based on connection path (Direct P2P vs TURN Relay)
+  function getDynamicBackpressure(conn, cfg) {
+    const peers = window.LS.p2p && window.LS.p2p.getPeerConnections ? window.LS.p2p.getPeerConnections() : {};
+    const peerMeta = conn && conn.peer ? peers[conn.peer] : null;
+    if (peerMeta && peerMeta.isRelay) {
+      return {
+        limit: 512 * 1024,   // 512 KB avoids bufferbloat & stalls on slow TURN relays
+        low: 128 * 1024
+      };
+    }
+    return {
+      limit: cfg.BACKPRESSURE_LIMIT || (2 * 1024 * 1024),
+      low: cfg.BACKPRESSURE_LOW || (512 * 1024)
+    };
   }
 
   // 2. Single Resumable File Stream Engine
   async function sendSingleFile(conn, file, currentIdx, totalFiles) {
     const cfg = window.LS.config;
-    const CHUNK_SIZE = getEffectiveChunkSize(conn, cfg.CHUNK_SIZE);
+    let CHUNK_SIZE = getEffectiveChunkSize(conn, cfg.CHUNK_SIZE);
     const BLOCK_SIZE = cfg.BLOCK_SIZE;
-    const BACKPRESSURE_LIMIT = cfg.BACKPRESSURE_LIMIT || (4 * 1024 * 1024);
-    const BACKPRESSURE_LOW = cfg.BACKPRESSURE_LOW || (1024 * 1024);
+    const initialBp = getDynamicBackpressure(conn, cfg);
+    let BACKPRESSURE_LIMIT = initialBp.limit;
+    let BACKPRESSURE_LOW = initialBp.low;
     const transferId = (file.name + '_' + file.size + '_' + (file.lastModified || 0)).replace(/[^a-zA-Z0-9_]/g, '_');
 
     isTransferring = true;
@@ -338,7 +359,7 @@
           currentTransferSession.state = 'paused';
         }
         if (progressSpeed) progressSpeed.textContent = '0.0 MB/s';
-        if (progressEta) progressEta.textContent = '⚠️ Stream paused (Screen locked). Unlock phone to resume.';
+        if (progressEta) progressEta.textContent = '⚠️ Connection paused. Reconnecting...';
         window.LS.ui.showToast(`Transfer paused at ${window.LS.ui.formatBytes(fileOffset)}`);
         if (btnResumeTransfer) btnResumeTransfer.style.display = 'inline-flex';
 
@@ -401,6 +422,16 @@
       while (blockOffset < blockBuffer.byteLength) {
         if (transferCancelled || !conn || !conn.open) break;
 
+        // Re-check dynamic backpressure (in case ICE stats finished discovering TURN relay after start)
+        const liveBp = getDynamicBackpressure(conn, cfg);
+        if (liveBp.limit < BACKPRESSURE_LIMIT) {
+          BACKPRESSURE_LIMIT = liveBp.limit;
+          BACKPRESSURE_LOW = liveBp.low;
+          if (conn.dataChannel) {
+            try { conn.dataChannel.bufferedAmountLowThreshold = BACKPRESSURE_LOW; } catch (e) {}
+          }
+        }
+
         // Optimal event-driven SCTP backpressure control (keeps pipe full at maximum link speed)
         if (conn.dataChannel && conn.dataChannel.bufferedAmount >= BACKPRESSURE_LIMIT) {
           await waitForBufferDrain(conn, BACKPRESSURE_LOW, BACKPRESSURE_LIMIT);
@@ -411,7 +442,28 @@
         // Zero-copy chunk view directly into existing blockBuffer (no garbage collection freezes)
         const chunkBuf = new Uint8Array(blockBuffer, blockOffset, sendLen);
 
-        conn.send(chunkBuf);
+        try {
+          conn.send(chunkBuf);
+        } catch (sendErr) {
+          console.warn('[LS:Transfer] DataChannel send error, adapting limits & retrying:', sendErr);
+          const dcState = conn && conn.dataChannel ? conn.dataChannel.readyState : 'closed';
+          if (dcState !== 'open') {
+            break; // Drop cleanly into the pause/reconnect loop
+          }
+          // Step down chunk/backpressure safely so mobile browsers or relays never crash the stream
+          if (CHUNK_SIZE > 16 * 1024) {
+            CHUNK_SIZE = 16 * 1024;
+          } else if (BACKPRESSURE_LIMIT > 256 * 1024) {
+            BACKPRESSURE_LIMIT = Math.max(256 * 1024, Math.floor(BACKPRESSURE_LIMIT / 2));
+            BACKPRESSURE_LOW = Math.max(64 * 1024, Math.floor(BACKPRESSURE_LIMIT / 4));
+            if (conn.dataChannel) {
+              try { conn.dataChannel.bufferedAmountLowThreshold = BACKPRESSURE_LOW; } catch (e) {}
+            }
+          }
+          await waitForBufferDrain(conn, BACKPRESSURE_LOW, Math.max(BACKPRESSURE_LOW, BACKPRESSURE_LIMIT - CHUNK_SIZE), 2000);
+          await new Promise(r => setTimeout(r, 40));
+          continue; // Retry this exact chunk without losing bytes
+        }
 
         blockOffset += sendLen;
         fileOffset += sendLen;
@@ -1183,9 +1235,14 @@
   setInterval(() => {
     if (incomingTransferId && activeIncomingTransfers[incomingTransferId]) {
       const active = activeIncomingTransfers[incomingTransferId];
-      if (active.lastChunkTime && (Date.now() - active.lastChunkTime > 5000) && active.receivedBytes < active.meta.size) {
+      const idleMs = active.lastChunkTime ? (Date.now() - active.lastChunkTime) : 0;
+      if (idleMs > 6000 && active.receivedBytes < active.meta.size) {
         if (progressSpeed) progressSpeed.textContent = '0.0 MB/s';
-        if (progressEta) progressEta.textContent = '⚠️ Stream paused (Phone screen locked). Unlock phone to resume.';
+        const idleSec = Math.round(idleMs / 1000);
+        if (progressEta) progressEta.textContent = `⚠️ Network stalled (${idleSec}s). Waiting for data...`;
+        if (idleMs > 10000 && window.LS.p2p && !window.LS.p2p.hasActiveConnections()) {
+          window.LS.p2p.ensureSignalingAlive();
+        }
       }
     }
   }, 2000);
